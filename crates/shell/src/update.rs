@@ -72,10 +72,39 @@ pub fn look(link: &Link) {
 pub fn fetch(link: &Link, r: Release, trial: bool) {
     let link = link.clone();
     thread("update", move || {
-        let done = bytes(&link, &r).and_then(|b| replace(&exe(), &b, &r, trial));
+        let done = run_hdr_update(&link, &r, trial);
         link.send(Msg::Updated(done));
     });
 }
+// Never substitute a stock executable if the HDR build cannot be produced.
+fn run_hdr_update(link: &Link, r: &Release, trial: bool) -> Result<(), String> {
+    use std::io::{BufRead, BufReader};
+    let script = smooth_platform::util::data_dir().join("HDRUpdater").join("Update.ps1");
+    let shell = PathBuf::from(std::env::var_os("SystemRoot").ok_or("SystemRoot")?)
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut cmd = Command::new(shell);
+    cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script).arg("-Version").arg(r.version.to_string()).arg("-Digest").arg(&r.sum)
+        .arg("-Owner").arg(std::process::id().to_string());
+    if trial { cmd.arg("-Trial"); }
+    let mut child = cmd.creation_flags(CREATE_NO_WINDOW.0).stdin(Stdio::null()).stdout(Stdio::piped())
+        .stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    for line in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
+        if let Some(n) = line.strip_prefix("HDR:").and_then(|s| s.trim().parse::<u8>().ok()) {
+            link.send(Msg::Fetched(n.min(100) as f32 / 100.0));
+        }
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(12) => Err("新版源码与 HDR 补丁不兼容，已保留当前版本。".into()),
+        Some(14) => Err("未完成管理员授权，已保留当前版本。".into()),
+        Some(15) => Err("已有 HDR 更新任务在运行。".into()),
+        _ => Err("HDR 更新失败。请查看 %LOCALAPPDATA%\\Smooth\\HDRUpdater\\update.log".into()),
+    }
+}
+
+#[allow(dead_code)]
 fn bytes(link: &Link, r: &Release) -> Result<Vec<u8>, String> {
     let mut told = 0;
     let part = |n: usize| {

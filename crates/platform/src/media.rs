@@ -82,6 +82,7 @@ pub enum Button {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Player {
     pub key: u64,
+    pub video: bool,
     pub app: String,
     pub playing: bool,
     pub can_play_pause: bool,
@@ -112,6 +113,7 @@ impl Transport {
         let playing = info.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
         Ok(Player {
             key: self.key,
+            video: info.PlaybackType().and_then(|t| t.Value()).ok() == Some(windows::Media::MediaPlaybackType::Video),
             app: self.app.clone(),
             playing,
             can_play_pause: c.IsPlayPauseToggleEnabled()? || if playing { c.IsPauseEnabled()? } else { c.IsPlayEnabled()? },

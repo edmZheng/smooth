@@ -203,6 +203,8 @@ pub struct App {
     pub revealed: Option<isize>,
     pub game: bool,
     visible: bool,
+    screen_off: bool,
+    locked: bool,
     /// The player whose sound moves the bars.
     listening: Option<String>,
     used: (String, i64),
@@ -312,6 +314,8 @@ impl App {
             revealed: None,
             game: false,
             visible: true,
+            screen_off: false,
+            locked: false,
             listening: None,
             used: (String::new(), util::now()),
             said: (String::new(), Instant::now()),
@@ -487,6 +491,13 @@ impl App {
 
     /// Start and stop whatever costs something, depending on what is on show.
     fn demand(&mut self) {
+        let video = self.st.players.iter().any(|p| p.playing && p.video);
+        for screen in &self.screens {
+            if let Some(b) = screen.surface(Slot::Bar(Island::Battery)) {
+                let active = liquid_active(self.visible, self.game, !self.covered.is_empty(), video, screen.side == Side::Here, self.motion.reduced);
+                b.page.pause_liquid(!active);
+            }
+        }
         let bar = self.visible && !self.game && self.screens.iter().any(|s| s.side == Side::Here);
         let widget = match self.shown.panel.as_ref().map(|p| &p.what) {
             Some(What::Widget(i)) => Some(*i),
@@ -780,10 +791,13 @@ impl App {
                 self.power();
                 self.refresh_power();
             }
-            Ev::Visible(on) => {
-                self.screen_time();
-                self.visible = on;
-                self.dirty |= topic::CLOCK;
+            Ev::DisplayOn(on) => {
+                self.screen_off = !on;
+                self.update_visibility();
+            }
+            Ev::Locked(locked) => {
+                self.locked = locked;
+                self.update_visibility();
             }
             Ev::Power => {
                 if self.power() {
@@ -961,6 +975,16 @@ impl App {
                 if st.net != n {
                     st.net = n;
                     self.dirty |= topic::NET;
+                }
+            }
+            Msg::Hdr(value, completed, failed) => {
+                if completed || !st.hdr_busy {
+                    st.hdr_busy = false;
+                    st.hdr = value;
+                    self.dirty |= topic::SOUND;
+                }
+                if failed {
+                    self.say("HDR", tr("That did not work"));
                 }
             }
             Msg::Screens(v) => {
@@ -1244,6 +1268,7 @@ impl App {
             self.st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
         }
         self.restyle();
+        jobs::hdr(&self.link, false);
         // Both take a while to answer, and the panel that shows them should open complete.
         let _ = self.to.light.send(power::Cmd::Refresh);
         let _ = self.to.power.send(power::Pick::Refresh);
@@ -1251,6 +1276,7 @@ impl App {
     }
     /// Screens came, went or changed size.
     fn rebuild(&mut self) {
+        if !self.st.hdr_busy { jobs::hdr(&self.link, false); }
         let same = {
             let now = self.monitors();
             now.len() == self.screens.len() && now.iter().zip(&self.screens).all(|(a, b)| *a == b.m)
@@ -1491,6 +1517,7 @@ impl App {
                 self.after(Tick::Look, 400);
             }
         }
+        if self.covered.is_empty() != covered.is_empty() { self.dirty |= topic::CLOCK; }
         self.covered = covered;
         // The settings stay open next to other windows, but not on top of a video.
         if self.shown.panel.as_ref().is_some_and(|p| matches!(p.what, What::Settings(_)) && wins::fullscreen(front) == Some(p.monitor)) {
@@ -1570,6 +1597,14 @@ impl App {
         self.depth(s).is_some_and(|d| (d as f32) < 80.0 * s.scale)
     }
 
+    fn update_visibility(&mut self) {
+        let visible = user_visible(self.locked, self.screen_off);
+        if visible != self.visible {
+            self.screen_time();
+            self.visible = visible;
+            self.dirty |= topic::CLOCK;
+        }
+    }
     fn power(&mut self) -> bool {
         let before = self.st.battery;
         let b = power::battery();
@@ -1628,6 +1663,7 @@ impl App {
         });
         let island = match &what {
             What::Widget(i) => *i,
+            What::Quick(Quick::Battery) => Island::Battery,
             What::Weather | What::Quick(_) => Island::Status,
             What::Start if self.st.cfg.bar.floating_panels => Island::Apps,
             What::Windows(_) => Island::Apps,
@@ -1639,7 +1675,7 @@ impl App {
                 return s.island(island).or_else(|| s.island(Island::Pill));
             }
             // Keyboard shortcuts and deeper Quick settings pages use the same button as a click.
-            let target = if matches!(what, What::Quick(_)) { &What::Quick(Quick::Main) } else { &what };
+            let target = if island == Island::Status && matches!(what, What::Quick(_)) { &What::Quick(Quick::Main) } else { &what };
             let bar = s.surface(Slot::Bar(island)).or_else(|| s.surface(Slot::Bar(Island::Pill)))?;
             let button = bar.page.out.spots.iter().find(|b| matches!(&b.act, Act::Toggle(w) if w == target));
             Some(button.map_or(bar.rect, |b| b.r.offset(bar.rect.x, bar.rect.y)))
@@ -1718,6 +1754,7 @@ impl App {
                         self.after(Tick::Rescan, 0);
                     }
                     Quick::Main => {
+                        jobs::hdr(&self.link, false);
                         let _ = self.to.net.send(net::Cmd::Refresh);
                     }
                     _ => {}
@@ -2257,6 +2294,13 @@ pub fn start(run: Run) -> Result<()> {
     Ok(())
 }
 
+fn user_visible(locked: bool, screen_off: bool) -> bool {
+    !locked && !screen_off
+}
+fn liquid_active(visible: bool, game: bool, fullscreen: bool, video: bool, shown: bool, reduced: bool) -> bool {
+    visible && shown && !game && !fullscreen && !video && !reduced
+}
+
 fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BANDS]) -> Option<[f32; os::audio::BANDS]> {
     (listening && playing).then_some(incoming)
 }
@@ -2265,6 +2309,20 @@ fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BAND
 mod tests {
     use super::*;
 
+    #[test]
+    fn liquid_lock_and_display_events_are_independent() {
+        assert!(!user_visible(true, true));
+        assert!(!user_visible(false, true));
+        assert!(!user_visible(true, false));
+        assert!(user_visible(false, false));
+    }
+    #[test]
+    fn liquid_only_runs_on_a_visible_idle_desktop() {
+        for mask in 0..64u8 {
+            let on = liquid_active(mask & 1 == 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0, mask & 16 == 0, mask & 32 != 0);
+            assert_eq!(on, mask == 0);
+        }
+    }
     #[test]
     fn step_aside_survives_native_start_menu_until_focus_leaves() {
         // Enter game mode when a fullscreen game covers a screen.

@@ -172,6 +172,53 @@ impl Wave {
     }
 }
 
+/// A periodic texture moves behind a fixed capsule mask. No animation timer on the UI thread.
+pub struct Liquid {
+    pub visual: SpriteVisual,
+    water: Layer,
+    motion: ScalarKeyFrameAnimation,
+    paused: Cell<bool>,
+    _mask: Layer,
+}
+impl Liquid {
+    pub fn new(gfx: &Rc<Gfx>, r: Rect, scale: f32, color: Color, value: f32) -> Result<Self> {
+        let c = &gfx.compositor;
+        let (w, h) = (r.w / scale, r.h / scale);
+        let water = gfx.layer()?;
+        water.paint(w, 2.0 * h, scale, |p| p.liquid(rect(0.0, 0.0, w, 2.0 * h), color, value, false))?;
+        let mask = gfx.layer()?;
+        mask.paint(w, h, scale, |p| p.fill(rect(0.0, 0.0, w, h), h / 2.0, Color::WHITE))?;
+        let b = c.CreateMaskBrush()?;
+        b.SetSource(water.brush())?;
+        b.SetMask(mask.brush())?;
+        let visual = c.CreateSpriteVisual()?;
+        visual.SetSize(v2(r.w, r.h))?;
+        visual.SetOffset(v3(r.x, r.y))?;
+        visual.SetBrush(&b)?;
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        a.InsertKeyFrame(0.0, 0.0)?;
+        // 30 distinct offsets/second, still one cycle in 4.8s. No application timer.
+        let easing = c.CreateStepEasingFunctionWithStepCount(144)?;
+        a.InsertKeyFrameWithEasingFunction(1.0, -r.h, &easing)?;
+        a.SetDuration(span(Duration::from_millis(4800)))?;
+        a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+        water.brush().StartAnimation(h!("Offset.Y"), &a)?;
+        Ok(Self { visual, water, motion: a, paused: Cell::new(false), _mask: mask })
+    }
+    pub fn set_paused(&self, pause: bool) {
+        if pause == self.paused.get() { return; }
+        let brush = self.water.brush();
+        let key = h!("Offset.Y");
+        let result = brush.TryGetAnimationController(key).and_then(|ctrl| {
+            if pause { ctrl.Pause() } else { ctrl.Resume() }
+        });
+        // A controller can be unavailable after a device reset.
+        if result.is_ok() || (if pause { brush.StopAnimation(key) } else { brush.StartAnimation(key, &self.motion) }).is_ok() {
+            self.paused.set(pause);
+        }
+    }
+}
+
 /// A line of text too long for its place, passing by with soft edges.
 pub struct Marquee {
     pub visual: SpriteVisual,

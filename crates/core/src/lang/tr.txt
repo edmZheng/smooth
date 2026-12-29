@@ -167,6 +167,7 @@ Bluetooth is off = Bluetooth kapalı
 No paired devices = Eşleştirilmiş cihaz yok
 Charging = Şarj oluyor
 Plugged in = Prize takılı
+Battery = Pil
 On battery = Pilde
 Mode = Mod
 Plan = Plan

@@ -248,6 +248,7 @@ pub struct Page {
     focus: Option<Frame>,
     caret: Option<Caret>,
     wave: Option<(Rect, Color, Wave)>,
+    liquid: Option<(Rect, Color, f32, smooth_compose::parts::Liquid)>,
     marquee: Option<(Rect, String, Marquee)>,
     sprites: HashMap<String, Live>,
     /// On their way out: from where to take them, and when.
@@ -277,6 +278,7 @@ impl Page {
             focus: None,
             caret: None,
             wave: None,
+            liquid: None,
             marquee: None,
             sprites: HashMap::new(),
             gone: vec![],
@@ -379,6 +381,17 @@ impl Page {
                 if let Some(f) = self.ring.take() {
                     self.drop_part(&f.visual);
                 }
+            }
+        }
+        let target = self.out.liquid.map(|(r, col, v)| (px(r, k), col, v));
+        if self.liquid.as_ref().map(|l| (l.0, l.1, l.2)) != target {
+            if let Some(l) = self.liquid.take() {
+                self.drop_part(&l.3.visual);
+            }
+            if let Some((r, col, v)) = target {
+                let l = smooth_compose::parts::Liquid::new(cx.gfx, r, k, col, v)?;
+                kids.InsertAtTop(&l.visual)?;
+                self.liquid = Some((r, col, v, l));
             }
         }
         match self.out.wave {
@@ -614,6 +627,9 @@ impl Page {
             let _ = w.2.set(v, time);
         }
     }
+    pub fn pause_liquid(&self, pause: bool) {
+        if let Some((_, _, _, water)) = &self.liquid { water.set_paused(pause); }
+    }
     pub fn has_wave(&self) -> bool {
         self.wave.is_some()
     }
@@ -789,6 +805,22 @@ pub struct Surface {
     pub rect: Rect,
 }
 
+// A live host backdrop on a second, higher surface changes the sampled
+// bounds of the whole overlay. Keep hover labels and previews independent.
+fn hover_background(what: &What) -> bool {
+    matches!(what, What::Tip(_) | What::Windows(_))
+}
+
+fn style_surface(glass: &Glass, cx: &Cx, style: &GlassStyle, what: &What) -> Result<()> {
+    use smooth_compose::Backdrop;
+    if hover_background(what) && matches!(style.backdrop, Backdrop::Live) {
+        let flat = GlassStyle { backdrop: Backdrop::Solid, shadow: style.shadow.clone(), shadow_reach: style.shadow_reach };
+        glass.style(&flat, &cx.st.pal)
+    } else {
+        glass.style(style, &cx.st.pal)
+    }
+}
+
 impl Surface {
     /// `anchor`: the point that stays while the glass grows.
     pub fn new(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), what: &What, r: Rect, anchor: (f32, f32)) -> Result<Surface> {
@@ -796,7 +828,7 @@ impl Surface {
         if matches!(what, What::Menu(_)) {
             glass.over()?;
         }
-        glass.style(style, &cx.st.pal)?;
+        style_surface(&glass, cx, style, what)?;
         glass.set_anchor(anchor.0, anchor.1)?;
         let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
         s.glass.move_to(s.shape(cx, r), None)?;
@@ -805,6 +837,12 @@ impl Surface {
     }
     fn shape(&self, cx: &Cx, r: Rect) -> Shape {
         Shape { rect: px(r, cx.scale), radius: views::radius(&self.what, r.h) * cx.scale }
+    }
+    pub fn prepare_popup(&self, cx: &Cx, style: &GlassStyle, what: &What) -> Result<()> {
+        if hover_background(&self.what) != hover_background(what) {
+            style_surface(&self.glass, cx, style, what)?;
+        }
+        Ok(())
     }
     /// Show `what` at `r`. Paints only when `dirty` touches what is shown.
     pub fn update(&mut self, cx: &Cx, what: &What, r: Rect, dirty: u32, spring: Option<Spring>) -> Result<()> {
@@ -857,7 +895,7 @@ impl Surface {
     }
     /// Colours or sizes changed: start over, without a transition.
     pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
-        self.glass.style(style, &cx.st.pal)?;
+        style_surface(&self.glass, cx, style, &self.what)?;
         for (p, _) in self.old.drain(..) {
             p.remove(&self.glass);
         }

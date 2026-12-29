@@ -1,0 +1,1181 @@
+diff --git a/crates/compose/src/painter.rs b/crates/compose/src/painter.rs
+index 07af8fa..3767a1c 100644
+--- a/crates/compose/src/painter.rs
++++ b/crates/compose/src/painter.rs
+@@ -349,6 +349,58 @@ impl<'a> Painter<'a> {
+             unsafe { self.dc.DrawGeometry(&g, &b, width, &self.gfx.shared.round) }
+         }
+     }
++    /// Liquid advances along X. Its front repeats vertically once per capsule height.
++    pub fn liquid(&self, a: Rect, color: Color, value: f32, still: bool) {
++        if value <= 0.0 { return; }
++        let h = a.h / if still { 1.0 } else { 2.0 };
++        let level = a.w * value;
++        let amp = 1.6_f32.min(0.16 * level.min(a.w - level).max(0.0));
++        let inset = |y: f32| {
++            if !still { return 0.0; }
++            let rad = h * 0.5;
++            rad - (rad * rad - (y - rad).powi(2)).max(0.0).sqrt()
++        };
++        let steps = if still { 120 } else { 240 };
++        let dy = a.h / steps as f32;
++        for back in [true, false] {
++            let edge = |y: f32| {
++                let t = std::f32::consts::TAU * y / h;
++                let wave = if back { 0.52 + 0.9 * (t + 2.25).sin() } else { t.sin() + 0.16 * (2.0 * t + 0.3).sin() };
++                (level + amp * wave).clamp(inset(y), a.w - inset(y))
++            };
++            let shape = self.path(|sink| unsafe {
++                sink.BeginFigure(v2(a.x + inset(0.0), a.y), D2D1_FIGURE_BEGIN_FILLED);
++                for i in 0..=steps {
++                    let y = i as f32 * dy;
++                    sink.AddLine(v2(a.x + edge(y), a.y + y));
++                }
++                for i in (0..=steps).rev() {
++                    let y = i as f32 * dy;
++                    sink.AddLine(v2(a.x + inset(y), a.y + y));
++                }
++                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
++            });
++            let light = color.mix(Color::WHITE, 0.30);
++            let deep = color.mix(Color::BLACK, 0.18);
++            let stops = if back {
++                [(0.0, color.alpha(0.44)), (0.8, color.alpha(0.48)), (1.0, light.alpha(0.65))]
++            } else {
++                [(0.0, deep), (0.76, color), (1.0, light)]
++            };
++            if let (Some(g), Some(b)) = (shape, self.gradient(&stops, (a.x, a.y), (a.x + level + amp, a.y))) {
++                unsafe { self.dc.FillGeometry(&g, &b, None) }
++            }
++        }
++        // A few pinpricks of light travel with the current.
++        for (x, y, radius) in [(0.42, 0.29, 0.036), (0.60, 0.70, 0.022), (0.73, 0.45, 0.026), (0.31, 0.82, 0.017)] {
++            let x = level * x;
++            let radius = h * radius;
++            if x < radius + inset(h * y) + 0.9 || x + radius > level - amp * 1.2 { continue; }
++            for n in 0..if still { 1 } else { 2 } {
++                self.circle(a.x + x, a.y + h * (y + n as f32), radius, Color::WHITE.alpha(0.53));
++            }
++        }
++    }
+     /// One line, vertically centred in `a`, ending with an ellipsis when it does not fit.
+     pub fn text(&self, s: &str, a: Rect, t: TextStyle) {
+         if let Some(cut) = self.gfx.shared.cut.borrow_mut().as_mut() {
+diff --git a/crates/compose/src/parts.rs b/crates/compose/src/parts.rs
+index b550326..80b38cd 100644
+--- a/crates/compose/src/parts.rs
++++ b/crates/compose/src/parts.rs
+@@ -172,6 +172,53 @@ impl Wave {
+     }
+ }
+ 
++/// A periodic texture moves behind a fixed capsule mask. No animation timer on the UI thread.
++pub struct Liquid {
++    pub visual: SpriteVisual,
++    water: Layer,
++    motion: ScalarKeyFrameAnimation,
++    paused: Cell<bool>,
++    _mask: Layer,
++}
++impl Liquid {
++    pub fn new(gfx: &Rc<Gfx>, r: Rect, scale: f32, color: Color, value: f32) -> Result<Self> {
++        let c = &gfx.compositor;
++        let (w, h) = (r.w / scale, r.h / scale);
++        let water = gfx.layer()?;
++        water.paint(w, 2.0 * h, scale, |p| p.liquid(rect(0.0, 0.0, w, 2.0 * h), color, value, false))?;
++        let mask = gfx.layer()?;
++        mask.paint(w, h, scale, |p| p.fill(rect(0.0, 0.0, w, h), h / 2.0, Color::WHITE))?;
++        let b = c.CreateMaskBrush()?;
++        b.SetSource(water.brush())?;
++        b.SetMask(mask.brush())?;
++        let visual = c.CreateSpriteVisual()?;
++        visual.SetSize(v2(r.w, r.h))?;
++        visual.SetOffset(v3(r.x, r.y))?;
++        visual.SetBrush(&b)?;
++        let a = c.CreateScalarKeyFrameAnimation()?;
++        a.InsertKeyFrame(0.0, 0.0)?;
++        // 30 distinct offsets/second, still one cycle in 4.8s. No application timer.
++        let easing = c.CreateStepEasingFunctionWithStepCount(144)?;
++        a.InsertKeyFrameWithEasingFunction(1.0, -r.h, &easing)?;
++        a.SetDuration(span(Duration::from_millis(4800)))?;
++        a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
++        water.brush().StartAnimation(h!("Offset.Y"), &a)?;
++        Ok(Self { visual, water, motion: a, paused: Cell::new(false), _mask: mask })
++    }
++    pub fn set_paused(&self, pause: bool) {
++        if pause == self.paused.get() { return; }
++        let brush = self.water.brush();
++        let key = h!("Offset.Y");
++        let result = brush.TryGetAnimationController(key).and_then(|ctrl| {
++            if pause { ctrl.Pause() } else { ctrl.Resume() }
++        });
++        // A controller can be unavailable after a device reset.
++        if result.is_ok() || (if pause { brush.StopAnimation(key) } else { brush.StartAnimation(key, &self.motion) }).is_ok() {
++            self.paused.set(pause);
++        }
++    }
++}
++
+ /// A line of text too long for its place, passing by with soft edges.
+ pub struct Marquee {
+     pub visual: SpriteVisual,
+diff --git a/crates/core/src/config.rs b/crates/core/src/config.rs
+index a8e1a50..a2a45e0 100644
+--- a/crates/core/src/config.rs
++++ b/crates/core/src/config.rs
+@@ -104,6 +104,7 @@ pub enum Island {
+     ScreenTime,
+     Wallpaper,
+     Tray,
++    Battery,
+     ShowDesktop,
+ }
+ 
+@@ -121,6 +122,7 @@ impl Island {
+         Island::ScreenTime,
+         Island::Wallpaper,
+         Island::Tray,
++        Island::Battery,
+         Island::ShowDesktop,
+     ];
+     /// The pill and the apps are the bar itself; the rest can be switched off.
+@@ -340,7 +342,7 @@ impl Default for Bar {
+         use Island::*;
+         Self {
+             edge: Edge::Bottom,
+-            order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
++            order: vec![Disk, Memory, Cpu, Battery, Status, Pill, Apps, Ai],
+             all_screens: true,
+             apps_on: AppsOn::Everywhere,
+             floating_panels: false,
+diff --git a/crates/core/src/lang/cs.txt b/crates/core/src/lang/cs.txt
+index dbdec1d..3d4b43b 100644
+--- a/crates/core/src/lang/cs.txt
++++ b/crates/core/src/lang/cs.txt
+@@ -165,6 +165,7 @@ Bluetooth is off = Bluetooth je vypnutý
+ No paired devices = Žádná spárovaná zařízení
+ Charging = Nabíjení
+ Plugged in = Připojeno k napájení
++Battery = Baterie
+ On battery = Na baterii
+ Mode = Režim
+ Plan = Plán
+diff --git a/crates/core/src/lang/de.txt b/crates/core/src/lang/de.txt
+index bf964f3..e5aea13 100644
+--- a/crates/core/src/lang/de.txt
++++ b/crates/core/src/lang/de.txt
+@@ -165,6 +165,7 @@ Bluetooth is off = Bluetooth ist aus
+ No paired devices = Keine gekoppelten Geräte
+ Charging = Wird geladen
+ Plugged in = Netzbetrieb
++Battery = Akku
+ On battery = Akkubetrieb
+ Mode = Modus
+ Plan = Energieplan
+diff --git a/crates/core/src/lang/es.txt b/crates/core/src/lang/es.txt
+index db0d6ff..7c82754 100644
+--- a/crates/core/src/lang/es.txt
++++ b/crates/core/src/lang/es.txt
+@@ -167,6 +167,7 @@ Bluetooth is off = El Bluetooth está desactivado
+ No paired devices = No hay dispositivos emparejados
+ Charging = Cargando
+ Plugged in = Conectado a la corriente
++Battery = Batería
+ On battery = Con batería
+ Mode = Modo
+ Plan = Plan
+diff --git a/crates/core/src/lang/fr.txt b/crates/core/src/lang/fr.txt
+index d7524bc..569c6fe 100644
+--- a/crates/core/src/lang/fr.txt
++++ b/crates/core/src/lang/fr.txt
+@@ -165,6 +165,7 @@ Bluetooth is off = Le Bluetooth est désactivé
+ No paired devices = Aucun appareil associé
+ Charging = En charge
+ Plugged in = Branché
++Battery = Batterie
+ On battery = Sur batterie
+ Mode = Mode
+ Plan = Plan d'alimentation
+diff --git a/crates/core/src/lang/hu.txt b/crates/core/src/lang/hu.txt
+index fa76242..773e7af 100644
+--- a/crates/core/src/lang/hu.txt
++++ b/crates/core/src/lang/hu.txt
+@@ -165,6 +165,7 @@ Bluetooth is off = A Bluetooth ki van kapcsolva
+ No paired devices = Nincsenek párosított eszközök
+ Charging = Töltés
+ Plugged in = Csatlakoztatva a hálózathoz
++Battery = Akkumulátor
+ On battery = Akkumulátorról
+ Mode = Mód
+ Plan = Terv
+diff --git a/crates/core/src/lang/it.txt b/crates/core/src/lang/it.txt
+index 6d78569..eee3b61 100644
+--- a/crates/core/src/lang/it.txt
++++ b/crates/core/src/lang/it.txt
+@@ -164,6 +164,7 @@ Bluetooth is off = Il Bluetooth è disattivato
+ No paired devices = Nessun dispositivo associato
+ Charging = In carica
+ Plugged in = Collegato alla corrente
++Battery = Batteria
+ On battery = A batteria
+ Mode = Modalità
+ Plan = Piano
+diff --git a/crates/core/src/lang/ja.txt b/crates/core/src/lang/ja.txt
+index bc5945a..68d5773 100644
+--- a/crates/core/src/lang/ja.txt
++++ b/crates/core/src/lang/ja.txt
+@@ -167,6 +167,7 @@ Bluetooth is off = Bluetoothはオフです
+ No paired devices = ペアリング済みのデバイスはありません
+ Charging = 充電中
+ Plugged in = 電源に接続中
++Battery = バッテリー
+ On battery = バッテリー駆動中
+ Mode = モード
+ Plan = プラン
+diff --git a/crates/core/src/lang/ko.txt b/crates/core/src/lang/ko.txt
+index fc2a1a8..4cc3c9f 100644
+--- a/crates/core/src/lang/ko.txt
++++ b/crates/core/src/lang/ko.txt
+@@ -166,6 +166,7 @@ Bluetooth is off = Bluetooth가 꺼져 있습니다
+ No paired devices = 페어링된 장치 없음
+ Charging = 충전 중
+ Plugged in = 전원 연결됨
++Battery = 배터리
+ On battery = 배터리 사용 중
+ Mode = 모드
+ Plan = 전원 관리 옵션
+diff --git a/crates/core/src/lang/pl.txt b/crates/core/src/lang/pl.txt
+index d1d7a64..dc80e6c 100644
+--- a/crates/core/src/lang/pl.txt
++++ b/crates/core/src/lang/pl.txt
+@@ -164,6 +164,7 @@ Bluetooth is off = Bluetooth jest wyłączony
+ No paired devices = Brak sparowanych urządzeń
+ Charging = Ładowanie
+ Plugged in = Podłączony do prądu
++Battery = Bateria
+ On battery = Na baterii
+ Mode = Tryb
+ Plan = Plan
+diff --git a/crates/core/src/lang/pt.txt b/crates/core/src/lang/pt.txt
+index 6ce1aa2..4a765f6 100644
+--- a/crates/core/src/lang/pt.txt
++++ b/crates/core/src/lang/pt.txt
+@@ -168,6 +168,7 @@ Bluetooth is off = O Bluetooth está desligado
+ No paired devices = Nenhum dispositivo emparelhado
+ Charging = Carregando
+ Plugged in = Na tomada
++Battery = Bateria
+ On battery = Na bateria
+ Mode = Modo
+ Plan = Plano
+diff --git a/crates/core/src/lang/ru.txt b/crates/core/src/lang/ru.txt
+index f7f3710..3a80eb8 100644
+--- a/crates/core/src/lang/ru.txt
++++ b/crates/core/src/lang/ru.txt
+@@ -164,6 +164,7 @@ Bluetooth is off = Bluetooth выключен
+ No paired devices = Нет сопряжённых устройств
+ Charging = Зарядка
+ Plugged in = Подключено к сети
++Battery = Батарея
+ On battery = От батареи
+ Mode = Режим
+ Plan = План
+diff --git a/crates/core/src/lang/tr.txt b/crates/core/src/lang/tr.txt
+index e5f1460..3227b12 100644
+--- a/crates/core/src/lang/tr.txt
++++ b/crates/core/src/lang/tr.txt
+@@ -167,6 +167,7 @@ Bluetooth is off = Bluetooth kapalı
+ No paired devices = Eşleştirilmiş cihaz yok
+ Charging = Şarj oluyor
+ Plugged in = Prize takılı
++Battery = Pil
+ On battery = Pilde
+ Mode = Mod
+ Plan = Plan
+diff --git a/crates/core/src/lang/vi.txt b/crates/core/src/lang/vi.txt
+index 223ae6d..ca2c1fa 100644
+--- a/crates/core/src/lang/vi.txt
++++ b/crates/core/src/lang/vi.txt
+@@ -168,6 +168,7 @@ Bluetooth is off = Bluetooth đã tắt
+ No paired devices = Chưa ghép nối thiết bị nào
+ Charging = Đang sạc
+ Plugged in = Đã cắm nguồn
++Battery = Pin
+ On battery = Đang dùng pin
+ Mode = Chế độ
+ Plan = Chế độ nguồn
+diff --git a/crates/core/src/lang/zh-cn.txt b/crates/core/src/lang/zh-cn.txt
+index a1386a5..35d087f 100644
+--- a/crates/core/src/lang/zh-cn.txt
++++ b/crates/core/src/lang/zh-cn.txt
+@@ -140,6 +140,7 @@ Network = 网络
+ Not available = 不可用
+ On = 开启
+ No output = 无输出设备
++Battery = 电量
+ Power = 电源
+ Brightness = 亮度
+ Volume = 音量
+diff --git a/crates/core/src/lang/zh-tw.txt b/crates/core/src/lang/zh-tw.txt
+index b97f6bd..bf64634 100644
+--- a/crates/core/src/lang/zh-tw.txt
++++ b/crates/core/src/lang/zh-tw.txt
+@@ -167,6 +167,7 @@ Bluetooth is off = 藍牙已關閉
+ No paired devices = 沒有已配對的裝置
+ Charging = 充電中
+ Plugged in = 已接上電源
++Battery = 電量
+ On battery = 使用電池中
+ Mode = 電源模式
+ Plan = 電源計劃
+diff --git a/crates/platform/src/media.rs b/crates/platform/src/media.rs
+index 1be3eda..f59ff2b 100644
+--- a/crates/platform/src/media.rs
++++ b/crates/platform/src/media.rs
+@@ -82,6 +82,7 @@ pub enum Button {
+ #[derive(Clone, Debug, PartialEq)]
+ pub struct Player {
+     pub key: u64,
++    pub video: bool,
+     pub app: String,
+     pub playing: bool,
+     pub can_play_pause: bool,
+@@ -112,6 +113,7 @@ impl Transport {
+         let playing = info.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+         Ok(Player {
+             key: self.key,
++            video: info.PlaybackType().and_then(|t| t.Value()).ok() == Some(windows::Media::MediaPlaybackType::Video),
+             app: self.app.clone(),
+             playing,
+             can_play_pause: c.IsPlayPauseToggleEnabled()? || if playing { c.IsPauseEnabled()? } else { c.IsPlayEnabled()? },
+diff --git a/crates/platform/src/power.rs b/crates/platform/src/power.rs
+index 07f56d4..ccf3647 100644
+--- a/crates/platform/src/power.rs
++++ b/crates/platform/src/power.rs
+@@ -279,6 +279,29 @@ struct SetWhite {
+ }
+ const COLOR_INFO: i32 = 15;
+ const HDR: u32 = 2;
++
++/// Match the desktop switch, including the built-in laptop display.
++pub fn hdr_active() -> Option<bool> {
++    unsafe {
++        let (mut n, mut k) = (0, 0);
++        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut n, &mut k) != ERROR_SUCCESS {
++            return None;
++        }
++        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); n as usize];
++        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); k as usize];
++        if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut n, paths.as_mut_ptr(), &mut k, modes.as_mut_ptr(), None) != ERROR_SUCCESS {
++            return None;
++        }
++        let mut active = None;
++        for p in paths.iter().take(n as usize) {
++            let mut c = ColorInfo { header: header::<ColorInfo>(COLOR_INFO, &p.targetInfo), flags: 0, encoding: 0, bits: 0, mode: 0 };
++            if DisplayConfigGetDeviceInfo(&mut c.header) == 0 && c.flags & 16 != 0 {
++                active = Some(active.unwrap_or(false) || c.mode == HDR);
++            }
++        }
++        active
++    }
++}
+ /// Not documented, though Twinkle Tray uses it too. So the answer is always checked.
+ const SET_WHITE: i32 = 0xFFFF_FFEE_u32 as i32;
+ static REFUSED: AtomicBool = AtomicBool::new(false);
+diff --git a/crates/shell/src/acts.rs b/crates/shell/src/acts.rs
+index c413777..d0f6aba 100644
+--- a/crates/shell/src/acts.rs
++++ b/crates/shell/src/acts.rs
+@@ -406,6 +406,12 @@ impl App {
+                     crate::update::fetch(&self.link, r, self.run.trial);
+                 }
+             }
++            Act::Hdr => {
++                if !self.st.hdr_busy {
++                    self.st.hdr_busy = true;
++                    jobs::hdr(&self.link, true);
++                }
++            }
+             Act::ColorPicker => {
+                 self.close(false);
+                 crate::pick::colour(&self.link);
+diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
+index 208c439..f461267 100644
+--- a/crates/shell/src/app.rs
++++ b/crates/shell/src/app.rs
+@@ -203,6 +203,8 @@ pub struct App {
+     pub revealed: Option<isize>,
+     pub game: bool,
+     visible: bool,
++    screen_off: bool,
++    locked: bool,
+     /// The player whose sound moves the bars.
+     listening: Option<String>,
+     used: (String, i64),
+@@ -312,6 +314,8 @@ impl App {
+             revealed: None,
+             game: false,
+             visible: true,
++            screen_off: false,
++            locked: false,
+             listening: None,
+             used: (String::new(), util::now()),
+             said: (String::new(), Instant::now()),
+@@ -487,6 +491,13 @@ impl App {
+ 
+     /// Start and stop whatever costs something, depending on what is on show.
+     fn demand(&mut self) {
++        let video = self.st.players.iter().any(|p| p.playing && p.video);
++        for screen in &self.screens {
++            if let Some(b) = screen.surface(Slot::Bar(Island::Battery)) {
++                let active = liquid_active(self.visible, self.game, !self.covered.is_empty(), video, screen.side == Side::Here, self.motion.reduced);
++                b.page.pause_liquid(!active);
++            }
++        }
+         let bar = self.visible && !self.game && self.screens.iter().any(|s| s.side == Side::Here);
+         let widget = match self.shown.panel.as_ref().map(|p| &p.what) {
+             Some(What::Widget(i)) => Some(*i),
+@@ -780,10 +791,13 @@ impl App {
+                 self.power();
+                 self.refresh_power();
+             }
+-            Ev::Visible(on) => {
+-                self.screen_time();
+-                self.visible = on;
+-                self.dirty |= topic::CLOCK;
++            Ev::DisplayOn(on) => {
++                self.screen_off = !on;
++                self.update_visibility();
++            }
++            Ev::Locked(locked) => {
++                self.locked = locked;
++                self.update_visibility();
+             }
+             Ev::Power => {
+                 if self.power() {
+@@ -963,6 +977,16 @@ impl App {
+                     self.dirty |= topic::NET;
+                 }
+             }
++            Msg::Hdr(value, completed, failed) => {
++                if completed || !st.hdr_busy {
++                    st.hdr_busy = false;
++                    st.hdr = value;
++                    self.dirty |= topic::SOUND;
++                }
++                if failed {
++                    self.say("HDR", tr("That did not work"));
++                }
++            }
+             Msg::Screens(v) => {
+                 if !matches!(&self.grab, crate::input::Grab::Slide(Slide::Brightness(_), ..)) {
+                     st.screens = v;
+@@ -1244,6 +1268,7 @@ impl App {
+             self.st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
+         }
+         self.restyle();
++        jobs::hdr(&self.link, false);
+         // Both take a while to answer, and the panel that shows them should open complete.
+         let _ = self.to.light.send(power::Cmd::Refresh);
+         let _ = self.to.power.send(power::Pick::Refresh);
+@@ -1251,6 +1276,7 @@ impl App {
+     }
+     /// Screens came, went or changed size.
+     fn rebuild(&mut self) {
++        if !self.st.hdr_busy { jobs::hdr(&self.link, false); }
+         let same = {
+             let now = self.monitors();
+             now.len() == self.screens.len() && now.iter().zip(&self.screens).all(|(a, b)| *a == b.m)
+@@ -1491,6 +1517,7 @@ impl App {
+                 self.after(Tick::Look, 400);
+             }
+         }
++        if self.covered.is_empty() != covered.is_empty() { self.dirty |= topic::CLOCK; }
+         self.covered = covered;
+         // The settings stay open next to other windows, but not on top of a video.
+         if self.shown.panel.as_ref().is_some_and(|p| matches!(p.what, What::Settings(_)) && wins::fullscreen(front) == Some(p.monitor)) {
+@@ -1570,6 +1597,14 @@ impl App {
+         self.depth(s).is_some_and(|d| (d as f32) < 80.0 * s.scale)
+     }
+ 
++    fn update_visibility(&mut self) {
++        let visible = user_visible(self.locked, self.screen_off);
++        if visible != self.visible {
++            self.screen_time();
++            self.visible = visible;
++            self.dirty |= topic::CLOCK;
++        }
++    }
+     fn power(&mut self) -> bool {
+         let before = self.st.battery;
+         let b = power::battery();
+@@ -1628,6 +1663,7 @@ impl App {
+         });
+         let island = match &what {
+             What::Widget(i) => *i,
++            What::Quick(Quick::Battery) => Island::Battery,
+             What::Weather | What::Quick(_) => Island::Status,
+             What::Start if self.st.cfg.bar.floating_panels => Island::Apps,
+             What::Windows(_) => Island::Apps,
+@@ -1639,7 +1675,7 @@ impl App {
+                 return s.island(island).or_else(|| s.island(Island::Pill));
+             }
+             // Keyboard shortcuts and deeper Quick settings pages use the same button as a click.
+-            let target = if matches!(what, What::Quick(_)) { &What::Quick(Quick::Main) } else { &what };
++            let target = if island == Island::Status && matches!(what, What::Quick(_)) { &What::Quick(Quick::Main) } else { &what };
+             let bar = s.surface(Slot::Bar(island)).or_else(|| s.surface(Slot::Bar(Island::Pill)))?;
+             let button = bar.page.out.spots.iter().find(|b| matches!(&b.act, Act::Toggle(w) if w == target));
+             Some(button.map_or(bar.rect, |b| b.r.offset(bar.rect.x, bar.rect.y)))
+@@ -1718,6 +1754,7 @@ impl App {
+                         self.after(Tick::Rescan, 0);
+                     }
+                     Quick::Main => {
++                        jobs::hdr(&self.link, false);
+                         let _ = self.to.net.send(net::Cmd::Refresh);
+                     }
+                     _ => {}
+@@ -2257,6 +2294,13 @@ pub fn start(run: Run) -> Result<()> {
+     Ok(())
+ }
+ 
++fn user_visible(locked: bool, screen_off: bool) -> bool {
++    !locked && !screen_off
++}
++fn liquid_active(visible: bool, game: bool, fullscreen: bool, video: bool, shown: bool, reduced: bool) -> bool {
++    visible && shown && !game && !fullscreen && !video && !reduced
++}
++
+ fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BANDS]) -> Option<[f32; os::audio::BANDS]> {
+     (listening && playing).then_some(incoming)
+ }
+@@ -2265,6 +2309,20 @@ fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BAND
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn liquid_lock_and_display_events_are_independent() {
++        assert!(!user_visible(true, true));
++        assert!(!user_visible(false, true));
++        assert!(!user_visible(true, false));
++        assert!(user_visible(false, false));
++    }
++    #[test]
++    fn liquid_only_runs_on_a_visible_idle_desktop() {
++        for mask in 0..64u8 {
++            let on = liquid_active(mask & 1 == 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0, mask & 16 == 0, mask & 32 != 0);
++            assert_eq!(on, mask == 0);
++        }
++    }
+     #[test]
+     fn step_aside_survives_native_start_menu_until_focus_leaves() {
+         // Enter game mode when a fullscreen game covers a screen.
+diff --git a/crates/shell/src/jobs.rs b/crates/shell/src/jobs.rs
+index 380cf07..758d20a 100644
+--- a/crates/shell/src/jobs.rs
++++ b/crates/shell/src/jobs.rs
+@@ -28,6 +28,7 @@ pub enum Msg {
+     Levels([f32; os::audio::BANDS]),
+     Sound(os::audio::Sound),
+     Net(os::net::Net),
++    Hdr(Option<bool>, bool, bool),
+     Screens(Vec<os::power::Screen>),
+     Schemes((Option<os::power::Mode>, Vec<os::power::Plan>)),
+     InUse(os::privacy::InUse),
+@@ -226,6 +227,31 @@ pub fn stats(link: &Link) -> Sender<StatsAsk> {
+ }
+ 
+ static APPS: AtomicU64 = AtomicU64::new(0);
++pub fn hdr(link: &Link, toggle: bool) {
++    let link = link.clone();
++    os::util::thread("hdr", move || {
++        let before = os::power::hdr_active();
++        if !toggle {
++            link.send(Msg::Hdr(before, false, false));
++            return;
++        }
++        let launcher = os::util::data_dir().join("HDR").join("一键切换HDR.exe");
++        if before.is_none() || std::process::Command::new(launcher).spawn().is_err() {
++            link.send(Msg::Hdr(before, true, true));
++            return;
++        }
++        for _ in 0..40 {
++            std::thread::sleep(Duration::from_millis(200));
++            let current = os::power::hdr_active();
++            if current.is_some() && current != before {
++                link.send(Msg::Hdr(current, true, false));
++                return;
++            }
++        }
++        link.send(Msg::Hdr(os::power::hdr_active(), true, true));
++    });
++}
++
+ pub fn apps(link: &Link) {
+     let link = link.clone();
+     let turn = APPS.fetch_add(1, SeqCst) + 1;
+diff --git a/crates/shell/src/layout.rs b/crates/shell/src/layout.rs
+index 4fb5aad..efa465f 100644
+--- a/crates/shell/src/layout.rs
++++ b/crates/shell/src/layout.rs
+@@ -20,7 +20,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
+     let mid = order.iter().position(|i| *i == Island::Pill).unwrap_or(0);
+     let mut items: Vec<_> = order.iter().map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { bar::size(st, sh, *ctx, *i).0 } }).collect();
+     // Keep the user's position in the order even when all favourite apps are closed.
+-    items.retain(|i| i.kind != Island::Tray || i.w > 0.0);
++    items.retain(|i| !matches!(i.kind, Island::Tray | Island::Battery) || i.w > 0.0);
+     // The apps take what the others leave.
+     let n = st.tasks_on(ctx.monitor).len();
+     loop {
+@@ -53,6 +53,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
+         // A panel stays over its island, and one from the side opens away from the pill.
+         let at = order.iter().position(|o| *o == i).unwrap_or(mid);
+         let hold = match at.cmp(&mid) {
++            _ if i == Island::Battery => 0.5,
+             Ordering::Less => 1.0,
+             Ordering::Equal => 0.5,
+             Ordering::Greater => 0.0,
+diff --git a/crates/shell/src/main.rs b/crates/shell/src/main.rs
+index 17e1f94..d694a5f 100644
+--- a/crates/shell/src/main.rs
++++ b/crates/shell/src/main.rs
+@@ -76,6 +76,7 @@ fn main() {
+         "--install" => end(install::install()),
+         "--uninstall" => end(install::uninstall()),
+         "--claude-statusline" => install::claude_line(),
++        "--hdr-version" => println!("Smooth-HDR/1 {}", env!("CARGO_PKG_VERSION")),
+         "--version" => println!("{} {}", smooth_core::APP, env!("CARGO_PKG_VERSION")),
+         "--help" | "-h" | "/?" => println!("{HELP}"),
+         other => {
+diff --git a/crates/shell/src/overlay.rs b/crates/shell/src/overlay.rs
+index af5b852..19cd725 100644
+--- a/crates/shell/src/overlay.rs
++++ b/crates/shell/src/overlay.rs
+@@ -57,6 +57,7 @@ pub fn grows_from(st: &State, w: &What) -> Option<Island> {
+ pub fn panel_owner(w: &What) -> Option<Island> {
+     match w {
+         What::Home | What::Start | What::Code | What::Clips | What::Shot | What::Update => Some(Island::Pill),
++        What::Quick(Quick::Battery) => Some(Island::Battery),
+         What::Quick(_) => Some(Island::Status),
+         _ => None,
+     }
+@@ -423,6 +424,7 @@ impl Overlay {
+             match (slot.as_mut(), want) {
+                 (Some(s), Some(p)) => {
+                     let r = rect_of(&p);
++                    s.prepare_popup(&cx, &self.style, &p.what)?;
+                     let jump = matches!(p.what, What::Menu(_)) && s.what != p.what;
+                     // From one app to the next the pointer is waiting for the pictures.
+                     let quick = s.what == p.what || matches!((&s.what, &p.what), (What::Windows(_), What::Windows(_)));
+@@ -994,6 +996,8 @@ mod tests {
+             for what in [What::Start, What::Home, What::Clips, What::Code, What::Shot, What::Update] {
+                 assert_eq!(grows_from(&st, &what), (!floating).then_some(Island::Pill));
+             }
++            assert_eq!(grows_from(&st, &What::Quick(Quick::Battery)), (!floating).then_some(Island::Battery));
++            assert_eq!(grows_from(&st, &What::Quick(Quick::Power)), (!floating).then_some(Island::Status));
+             assert_eq!(grows_from(&st, &What::Quick(Quick::Main)), (!floating).then_some(Island::Status));
+             assert_eq!(grows_from(&st, &What::Widget(Island::Github)), None);
+         }
+diff --git a/crates/shell/src/render.rs b/crates/shell/src/render.rs
+index 9e1c238..e82ef55 100644
+--- a/crates/shell/src/render.rs
++++ b/crates/shell/src/render.rs
+@@ -64,6 +64,9 @@ pub fn run(args: &[String]) -> Result<()> {
+             eprintln!("unknown view: {name}");
+             std::process::exit(2);
+         };
++        if let (Some(b), Some(n)) = (st.battery.as_mut(), val("charge").and_then(|s| s.parse::<u8>().ok())) {
++            b.percent = n.min(100);
++        }
+         let out = args.get(1).cloned().unwrap_or("out.png".into());
+         // The first pass finds out which pictures are needed.
+         for _ in 0..2 {
+@@ -88,6 +91,13 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
+     let island = |s: &str| Island::ALL.iter().copied().find(|i| format!("{i:?}").to_lowercase() == s);
+     Some(vec![match name {
+         "bar" => return Some(vec![]),
++        "battery" | "battery-charging" | "battery-full" | "battery-low" | "battery-paused" => {
++            let charging = name == "battery-charging";
++            let plugged = charging || matches!(name, "battery-full" | "battery-paused");
++            let percent = match name { "battery-full" => 100, "battery-low" => 9, _ => 64 };
++            st.battery = Some(os::power::Battery { percent, charging, plugged, saver: false, minutes: None });
++            What::Island(Island::Battery)
++        }
+         "home" => What::Home,
+         "month" => {
+             st.month = true;
+@@ -150,7 +160,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
+         "windows" => What::Windows("Notes".into()),
+         "media-preview" | "media-paused" => {
+             let id = "MSEdge";
+-            st.players.push(os::media::Player { key: 1, app: id.into(), playing: name == "media-preview", can_play_pause: true, can_prev: true, can_next: true });
++            st.players.push(os::media::Player { key: 1, video: false, app: id.into(), playing: name == "media-preview", can_play_pause: true, can_prev: true, can_next: true });
+             st.owner.insert(401, id.into());
+             st.wins.push(os::wins::Win { hwnd: 401, title: "Northern Lights – The Quiet Hours".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized: true, monitor: 1 });
+             What::Windows(id.into())
+@@ -202,6 +212,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
+             What::Quick(Quick::Main)
+         }
+         "sound" => What::Quick(Quick::Sound),
++        "battery-power" => What::Quick(Quick::Battery),
+         "power" => What::Quick(Quick::Power),
+         "weather" => What::Weather,
+         "menu" => What::Menu(Menu::App("Notes".into())),
+@@ -416,6 +427,9 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
+         for s in &out.sprites {
+             draw_sprite(p, &st.pal, &s.draw, s.r);
+         }
++        if let Some((r, c, value)) = out.liquid {
++            p.liquid(r, c, value, true);
++        }
+         if let Some((r, c)) = out.wave {
+             for i in 0..5 {
+                 let h = r.h * [0.45, 0.8, 1.0, 0.6, 0.3][i];
+diff --git a/crates/shell/src/state.rs b/crates/shell/src/state.rs
+index 4514b94..98c712b 100644
+--- a/crates/shell/src/state.rs
++++ b/crates/shell/src/state.rs
+@@ -55,6 +55,7 @@ pub enum Quick {
+     Bluetooth,
+     Sound,
+     Power,
++    Battery,
+ }
+ 
+ #[derive(Clone, Debug, PartialEq)]
+@@ -229,6 +230,7 @@ pub enum Act {
+     /// Ask for a new version now.
+     LookForUpdate,
+     Update,
++    Hdr,
+     ColorPicker,
+     Quit,
+     RestartExplorer,
+@@ -378,6 +380,8 @@ pub struct State {
+     pub mixer: bool,
+     pub net: os::net::Net,
+     pub battery: Option<os::power::Battery>,
++    pub hdr: Option<bool>,
++    pub hdr_busy: bool,
+     pub screens: Vec<os::power::Screen>,
+     pub mode: Option<os::power::Mode>,
+     pub plans: Vec<os::power::Plan>,
+@@ -468,6 +472,8 @@ impl State {
+             mixer: false,
+             net: Default::default(),
+             battery: None,
++            hdr: None,
++            hdr_busy: false,
+             screens: vec![],
+             mode: None,
+             plans: vec![],
+diff --git a/crates/shell/src/surface.rs b/crates/shell/src/surface.rs
+index 0195fc0..5186b43 100644
+--- a/crates/shell/src/surface.rs
++++ b/crates/shell/src/surface.rs
+@@ -248,6 +248,7 @@ pub struct Page {
+     focus: Option<Frame>,
+     caret: Option<Caret>,
+     wave: Option<(Rect, Color, Wave)>,
++    liquid: Option<(Rect, Color, f32, smooth_compose::parts::Liquid)>,
+     marquee: Option<(Rect, String, Marquee)>,
+     sprites: HashMap<String, Live>,
+     /// On their way out: from where to take them, and when.
+@@ -277,6 +278,7 @@ impl Page {
+             focus: None,
+             caret: None,
+             wave: None,
++            liquid: None,
+             marquee: None,
+             sprites: HashMap::new(),
+             gone: vec![],
+@@ -381,6 +383,17 @@ impl Page {
+                 }
+             }
+         }
++        let target = self.out.liquid.map(|(r, col, v)| (px(r, k), col, v));
++        if self.liquid.as_ref().map(|l| (l.0, l.1, l.2)) != target {
++            if let Some(l) = self.liquid.take() {
++                self.drop_part(&l.3.visual);
++            }
++            if let Some((r, col, v)) = target {
++                let l = smooth_compose::parts::Liquid::new(cx.gfx, r, k, col, v)?;
++                kids.InsertAtTop(&l.visual)?;
++                self.liquid = Some((r, col, v, l));
++            }
++        }
+         match self.out.wave {
+             Some((r, c)) => {
+                 let r = px(r, k);
+@@ -614,6 +627,9 @@ impl Page {
+             let _ = w.2.set(v, time);
+         }
+     }
++    pub fn pause_liquid(&self, pause: bool) {
++        if let Some((_, _, _, water)) = &self.liquid { water.set_paused(pause); }
++    }
+     pub fn has_wave(&self) -> bool {
+         self.wave.is_some()
+     }
+@@ -789,6 +805,22 @@ pub struct Surface {
+     pub rect: Rect,
+ }
+ 
++// A live host backdrop on a second, higher surface changes the sampled
++// bounds of the whole overlay. Keep hover labels and previews independent.
++fn hover_background(what: &What) -> bool {
++    matches!(what, What::Tip(_) | What::Windows(_))
++}
++
++fn style_surface(glass: &Glass, cx: &Cx, style: &GlassStyle, what: &What) -> Result<()> {
++    use smooth_compose::Backdrop;
++    if hover_background(what) && matches!(style.backdrop, Backdrop::Live) {
++        let flat = GlassStyle { backdrop: Backdrop::Solid, shadow: style.shadow.clone(), shadow_reach: style.shadow_reach };
++        glass.style(&flat, &cx.st.pal)
++    } else {
++        glass.style(style, &cx.st.pal)
++    }
++}
++
+ impl Surface {
+     /// `anchor`: the point that stays while the glass grows.
+     pub fn new(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), what: &What, r: Rect, anchor: (f32, f32)) -> Result<Surface> {
+@@ -796,7 +828,7 @@ impl Surface {
+         if matches!(what, What::Menu(_)) {
+             glass.over()?;
+         }
+-        glass.style(style, &cx.st.pal)?;
++        style_surface(&glass, cx, style, what)?;
+         glass.set_anchor(anchor.0, anchor.1)?;
+         let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
+         s.glass.move_to(s.shape(cx, r), None)?;
+@@ -806,6 +838,12 @@ impl Surface {
+     fn shape(&self, cx: &Cx, r: Rect) -> Shape {
+         Shape { rect: px(r, cx.scale), radius: views::radius(&self.what, r.h) * cx.scale }
+     }
++    pub fn prepare_popup(&self, cx: &Cx, style: &GlassStyle, what: &What) -> Result<()> {
++        if hover_background(&self.what) != hover_background(what) {
++            style_surface(&self.glass, cx, style, what)?;
++        }
++        Ok(())
++    }
+     /// Show `what` at `r`. Paints only when `dirty` touches what is shown.
+     pub fn update(&mut self, cx: &Cx, what: &What, r: Rect, dirty: u32, spring: Option<Spring>) -> Result<()> {
+         let key = views::key(cx.st, what);
+@@ -857,7 +895,7 @@ impl Surface {
+     }
+     /// Colours or sizes changed: start over, without a transition.
+     pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
+-        self.glass.style(style, &cx.st.pal)?;
++        style_surface(&self.glass, cx, style, &self.what)?;
+         for (p, _) in self.old.drain(..) {
+             p.remove(&self.glass);
+         }
+diff --git a/crates/shell/src/ui.rs b/crates/shell/src/ui.rs
+index 1eea527..3dd63e8 100644
+--- a/crates/shell/src/ui.rs
++++ b/crates/shell/src/ui.rs
+@@ -165,6 +165,7 @@ pub struct Out {
+     pub ring: Option<(Rect, f32)>,
+     pub sprites: Vec<Sprite>,
+     pub wave: Option<(Rect, Color)>,
++    pub liquid: Option<(Rect, Color, f32)>,
+     pub thumbs: Vec<(isize, Rect)>,
+     /// Text too long for its place: it scrolls by.
+     pub marquee: Option<(Rect, String, TextStyle)>,
+diff --git a/crates/shell/src/update.rs b/crates/shell/src/update.rs
+index c49b11a..bb3ff18 100644
+--- a/crates/shell/src/update.rs
++++ b/crates/shell/src/update.rs
+@@ -72,10 +72,39 @@ pub fn look(link: &Link) {
+ pub fn fetch(link: &Link, r: Release, trial: bool) {
+     let link = link.clone();
+     thread("update", move || {
+-        let done = bytes(&link, &r).and_then(|b| replace(&exe(), &b, &r, trial));
++        let done = run_hdr_update(&link, &r, trial);
+         link.send(Msg::Updated(done));
+     });
+ }
++// Never substitute a stock executable if the HDR build cannot be produced.
++fn run_hdr_update(link: &Link, r: &Release, trial: bool) -> Result<(), String> {
++    use std::io::{BufRead, BufReader};
++    let script = smooth_platform::util::data_dir().join("HDRUpdater").join("Update.ps1");
++    let shell = PathBuf::from(std::env::var_os("SystemRoot").ok_or("SystemRoot")?)
++        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
++    let mut cmd = Command::new(shell);
++    cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
++        .arg(script).arg("-Version").arg(r.version.to_string()).arg("-Digest").arg(&r.sum)
++        .arg("-Owner").arg(std::process::id().to_string());
++    if trial { cmd.arg("-Trial"); }
++    let mut child = cmd.creation_flags(CREATE_NO_WINDOW.0).stdin(Stdio::null()).stdout(Stdio::piped())
++        .stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
++    for line in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
++        if let Some(n) = line.strip_prefix("HDR:").and_then(|s| s.trim().parse::<u8>().ok()) {
++            link.send(Msg::Fetched(n.min(100) as f32 / 100.0));
++        }
++    }
++    let status = child.wait().map_err(|e| e.to_string())?;
++    match status.code() {
++        Some(0) => Ok(()),
++        Some(12) => Err("新版源码与 HDR 补丁不兼容，已保留当前版本。".into()),
++        Some(14) => Err("未完成管理员授权，已保留当前版本。".into()),
++        Some(15) => Err("已有 HDR 更新任务在运行。".into()),
++        _ => Err("HDR 更新失败。请查看 %LOCALAPPDATA%\\Smooth\\HDRUpdater\\update.log".into()),
++    }
++}
++
++#[allow(dead_code)]
+ fn bytes(link: &Link, r: &Release) -> Result<Vec<u8>, String> {
+     let mut told = 0;
+     let part = |n: usize| {
+diff --git a/crates/shell/src/views/bar.rs b/crates/shell/src/views/bar.rs
+index 0e6b1a1..2d664b3 100644
+--- a/crates/shell/src/views/bar.rs
++++ b/crates/shell/src/views/bar.rs
+@@ -79,6 +79,7 @@ pub fn draw(ui: &mut Ui, i: Island) {
+         s.tip = match i {
+             Island::Ai if st.cfg.ai.detail == Detail::Rings => Some(s.detail.clone()),
+             Island::ShowDesktop => Some(s.label.clone()),
++            Island::Battery => Some(s.detail.clone()),
+             _ => None,
+         };
+     }
+@@ -90,6 +91,14 @@ fn detail(st: &State, i: Island) -> String {
+     let s = &st.stats;
+     match i {
+         Island::Memory if s.mem_total > 0 => format!("{}, {}", percent(s.mem_used as f32 / s.mem_total as f32), bytes(s.mem_used)),
++        Island::Battery => st.battery.map_or_else(String::new, |b| {
++            let source = if b.charging { tr("Charging") } else if b.plugged { tr("Plugged in") } else { tr("On battery") };
++            let detail = format!("{} · {}", source, smooth_core::i18n::percent(b.percent));
++            if let Some(m) = b.minutes.filter(|_| !b.plugged && !b.charging) {
++                return format!("{} · {}", detail, tr("{} left").replace("{}", &span(m as i64 * 60)));
++            }
++            detail
++        }),
+         Island::Cpu => percent(s.cpu),
+         Island::Disk => s.disks.first().map_or(String::new(), |d| match st.cfg.bar.disk {
+             DiskShows::Free => format!("{}: {}", d.letter, tr("{} free").replace("{}", &bytes(d.free))),
+@@ -131,6 +140,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
+             Pill::Media => (st.track.as_ref().map(|t| format!("{} – {}", t.title, t.artist))?, Act::Toggle(What::Home)),
+             _ => (tr("Home").to_string(), Act::Toggle(What::Home)),
+         }),
++        Island::Battery => Some((tr("Battery").into(), Act::Toggle(What::Quick(Quick::Battery)))),
+         Island::Memory => w("Memory"),
+         Island::Cpu => w("Processor"),
+         Island::Disk => w("Disks"),
+@@ -260,6 +270,38 @@ fn tray(f: &mut Flow, st: &State, ctx: Ctx) {
+     f.gap(5.0);
+ }
+ 
++/// A single continuous hue curve for both the meter and the power panel.
++pub fn battery_color(c: &Palette, percent: u8) -> Color {
++    let t = f32::from(percent.min(100)) / 100.0;
++    let hue = (-6.0 + t * (110.0 + 50.0 * t)).rem_euclid(360.0);
++    let (sat, light) = if c.dark { (0.91 - 0.19 * t, 0.64 - 0.095 * t) } else { (0.83 - 0.05 * t, 0.47 - 0.13 * t) };
++    Color::from_hsl(hue, sat, light)
++}
++
++/// The island itself is the gauge. Keep the exact reading in the tooltip in both modes.
++fn battery(f: &mut Flow, st: &State) {
++    let Some(b) = st.battery else { return };
++    let c = f.c;
++    let value = f32::from(b.percent) / 100.0;
++    let col = battery_color(&c, b.percent);
++    if b.charging || b.plugged {
++        f.add(H, |ui, r| {
++            let glyph = if b.charging { g::BOLT } else if b.percent == 100 { g::CHECK } else { g::PAUSE };
++            ui.p.ring(r.cx(), r.cy(), 16.5, 3.0, value, col, c.text.alpha(0.18));
++            ui.p.icon(glyph, r, if b.charging { 18.0 } else { 14.0 }, col);
++        });
++        return;
++    }
++    f.add(82.0, |ui, r| {
++        let r = r.inset(4.0, 4.0);
++        if st.look.animations && !b.saver && b.percent > 0 && b.percent < 100 {
++            ui.out.liquid = Some((r, col, value));
++        } else {
++            ui.p.liquid(r, col, value, true);
++        }
++    });
++}
++
+ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
+     let c = f.c;
+     let day = Date::of(st.now);
+@@ -267,6 +309,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
+         Island::Pill => return pill(f, st),
+         Island::Apps => return apps(f, st, ctx),
+         Island::Tray => return tray(f, st, ctx),
++        Island::Battery => return battery(f, st),
+         Island::ShowDesktop => return f.add(H, |ui, r| ui.p.icon(g::SCREEN, r, 18.0, c.text)),
+         Island::Status => {
+             f.gap(6.0);
+@@ -303,12 +346,6 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
+                 f.icon(net_glyph(st), 15.0, if st.net.online { c.text } else { c.dim });
+                 f.gap(8.0);
+                 f.icon(volume_glyph(st), 15.0, if st.sound.muted { c.dim } else { c.text });
+-                if let Some(b) = &st.battery {
+-                    f.gap(8.0);
+-                    f.icon(battery_glyph(b), 17.0, if b.percent <= 10 && !b.plugged { c.bad } else { c.text });
+-                    f.gap(3.0);
+-                    f.sized(&smooth_core::i18n::percent(b.percent), "88%", 12.5, 400, c.dim);
+-                }
+             });
+             let now = smooth_core::i18n::long_date(day) + ", " + &st.clock(minutes(st.now));
+             chunk(f, tr("Home"), now, Act::Toggle(What::Home), &mut |f| {
+diff --git a/crates/shell/src/views/mod.rs b/crates/shell/src/views/mod.rs
+index d71bb3c..55060f3 100644
+--- a/crates/shell/src/views/mod.rs
++++ b/crates/shell/src/views/mod.rs
+@@ -55,6 +55,7 @@ pub fn title(st: &State, w: &What) -> String {
+         What::Clips => tr("Clipboard").into(),
+         What::Shot => tr("Screenshot").into(),
+         What::Update => tr("New version").into(),
++        What::Quick(Quick::Battery) => tr("Power").into(),
+         What::Quick(_) => tr("Quick settings").into(),
+         What::Weather => tr("Weather").into(),
+         What::Windows(id) => st.app_name(id),
+@@ -76,6 +77,7 @@ pub fn topics(w: &What) -> u32 {
+         What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS,
+         What::Island(I::Status) => CLOCK | NET | SOUND | POWER | WEATHER | PRIVACY,
+         What::Island(I::Tray) => TRAY | ICONS,
++        What::Island(I::Battery) => POWER,
+         What::Island(I::ShowDesktop) => 0,
+         What::Island(I::Apps) | What::Widget(I::Apps) => APPS | ICONS,
+         What::Island(I::Memory | I::Cpu | I::Disk | I::Network) => STATS,
+diff --git a/crates/shell/src/views/quick.rs b/crates/shell/src/views/quick.rs
+index d623e12..ca9569b 100644
+--- a/crates/shell/src/views/quick.rs
++++ b/crates/shell/src/views/quick.rs
+@@ -60,7 +60,7 @@ pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
+         Quick::Wifi | Quick::Bluetooth => 440.0,
+         Quick::Tray => (PAD * 2.0 + 48.0 + tray(st).len().max(1) as f32 * 46.0).min(500.0),
+         Quick::Sound => (PAD * 2.0 + 48.0 + 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)).min(620.0),
+-        Quick::Power => PAD * 2.0 + 48.0 + if st.battery.is_some() { 76.0 } else { 0.0 } + if st.mode.is_some() { 28.0 + 40.0 + 12.0 } else { 0.0 } + 28.0 + st.plans.len() as f32 * 42.0 + 44.0,
++        Quick::Battery | Quick::Power => PAD * 2.0 + 48.0 + if st.battery.is_some() { 76.0 } else { 0.0 } + if st.mode.is_some() { 28.0 + 40.0 + 12.0 } else { 0.0 } + 28.0 + st.plans.len() as f32 * 42.0 + 44.0,
+     };
+     (W, h.min(ctx.h - 24.0))
+ }
+@@ -87,7 +87,7 @@ pub fn draw(ui: &mut Ui, q: Quick) {
+             let st = ui.st;
+             ui.out.body = Some((a, 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)));
+         }
+-        Quick::Power => power(ui, a),
++        Quick::Battery | Quick::Power => power(ui, a, q == Quick::Battery),
+     }
+ }
+ 
+@@ -256,7 +256,7 @@ fn shortcuts(ui: &mut Ui, mut a: Rect) {
+         (g::PICKER, tr("Colour picker"), None, Act::ColorPicker),
+         (g::NIGHT, tr("Night light"), None, Act::Url("ms-settings:nightlight".into())),
+         (g::CAST, tr("Cast"), None, Act::Url("ms-settings-connectabledevices:devicediscovery".into())),
+-        (g::ACCESS, tr("Accessibility"), None, Act::Url("ms-settings:easeofaccess".into())),
++        (g::SCREEN, "HDR", st.hdr, Act::Hdr),
+     ];
+     let mut it = tiles.into_iter();
+     for _ in 0..2 {
+@@ -314,16 +314,23 @@ fn bluetooth(ui: &mut Ui, mut a: Rect) {
+     }
+ }
+ 
+-fn power(ui: &mut Ui, mut a: Rect) {
++fn power(ui: &mut Ui, mut a: Rect, from_battery: bool) {
+     let (st, c) = (ui.st, ui.c);
+-    head(ui, &mut a, tr("Power"), None);
++    if from_battery {
++        let mut h = a.cut_top(36.0);
++        a.cut_top(12.0);
++        ui.icon_button(h.cut_right(34.0).center(32.0, 32.0), g::CLOSE, tr("Close"), Act::Close);
++        ui.text(tr("Power"), h.inset(6.0, 0.0), 15.0, 600, c.text);
++    } else {
++        head(ui, &mut a, tr("Power"), None);
++    }
+     if let Some(b) = &st.battery {
+         let mut r = a.cut_top(64.0);
+         a.cut_top(12.0);
+         ui.card(r);
+         r = r.inset(16.0, 0.0);
+         let ring = r.cut_left(44.0);
+-        let col = if b.percent <= 15 && !b.plugged { c.bad } else { c.good };
++        let col = super::bar::battery_color(&c, b.percent);
+         ui.p.ring(ring.cx(), ring.cy(), 18.0, 4.5, b.percent as f32 / 100.0, col, c.track);
+         r.cut_left(12.0);
+         ui.text(&smooth_core::i18n::percent(b.percent), rect(r.x, r.cy() - 21.0, r.w, 22.0), 17.0, 600, c.text);
+diff --git a/crates/shell/src/views/settings.rs b/crates/shell/src/views/settings.rs
+index c857878..eb1877c 100644
+--- a/crates/shell/src/views/settings.rs
++++ b/crates/shell/src/views/settings.rs
+@@ -181,6 +181,7 @@ pub fn island_name(i: Island) -> &'static str {
+     match i {
+         Island::Status => tr("Clock and status"),
+         Island::Tray => tr("Tray icons"),
++        Island::Battery => tr("Battery"),
+         Island::Pill => tr("Pill"),
+         Island::Apps => tr("Apps"),
+         Island::Memory => tr("Memory"),
+diff --git a/crates/shell/src/views/update.rs b/crates/shell/src/views/update.rs
+index f3e7c82..1ca5745 100644
+--- a/crates/shell/src/views/update.rs
++++ b/crates/shell/src/views/update.rs
+@@ -88,7 +88,7 @@ pub fn draw(ui: &mut Ui) {
+         }
+     }
+     let part = match u.stage {
+-        Stage::Fetching(v) => Some((v, tr("Fetching the new version"))),
++        Stage::Fetching(v) => Some((v, match v { v if v < 0.3 => "正在下载源码并应用 HDR 补丁", v if v < 0.8 => "正在编译 HDR 版，请稍候", v if v < 0.95 => "正在验证新版", _ => "准备安装，请确认管理员授权" })),
+         Stage::Ready => Some((1.0, tr("Starting it"))),
+         _ => None,
+     };
+@@ -111,7 +111,7 @@ pub fn draw(ui: &mut Ui) {
+         foot.cut_right(6.0);
+     };
+     if newer {
+-        last(if matches!(u.stage, Stage::Failed(_)) { tr("Try again") } else { tr("Update now") }, Kind::Primary, Act::Update);
++        last(if matches!(u.stage, Stage::Failed(_)) { tr("Try again") } else { "更新并保留 HDR" }, Kind::Primary, Act::Update);
+         last(tr("Not now"), Kind::Quiet, Act::Close);
+     } else {
+         last(tr("Close"), Kind::Normal, Act::Close);
+diff --git a/crates/shell/src/views/widgets.rs b/crates/shell/src/views/widgets.rs
+index 6fdf64c..c4eca94 100644
+--- a/crates/shell/src/views/widgets.rs
++++ b/crates/shell/src/views/widgets.rs
+@@ -551,7 +551,7 @@ mod tests {
+         st.owner.insert(1, "Player".into());
+         st.wins.push(Win { hwnd: 1, title: "Other.exe".into(), aumid: "Player.Id".into(), exe: r"C:\Apps\Player.exe".into(), pid: 1, minimized: false, monitor: 1 });
+         for (key, app) in [(1, "Other.exe"), (2, "player.EXE")] {
+-            st.players.push(Player { key, app: app.into(), playing: key == 1, can_play_pause: true, can_prev: false, can_next: false });
++            st.players.push(Player { key, video: false, app: app.into(), playing: key == 1, can_play_pause: true, can_prev: false, can_next: false });
+         }
+         st
+     }
+diff --git a/crates/shell/src/win.rs b/crates/shell/src/win.rs
+index 64c71cb..5f4c406 100644
+--- a/crates/shell/src/win.rs
++++ b/crates/shell/src/win.rs
+@@ -53,7 +53,8 @@ pub enum Ev {
+     /// Woke up from sleep.
+     Resumed,
+     /// The screen went on or off, or the session was locked or unlocked.
+-    Visible(bool),
++    DisplayOn(bool),
++    Locked(bool),
+     Power,
+     Explorer,
+     /// Explorer reported that appbar positions changed (`ABN_POSCHANGED`).
+@@ -249,14 +250,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
+                 PBT_POWERSETTINGCHANGE => {
+                     let s = &*(l.0 as *const POWERBROADCAST_SETTING);
+                     if s.PowerSetting == windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE {
+-                        push(Ev::Visible(s.Data[0] != 0));
++                        push(Ev::DisplayOn(s.Data[0] != 0));
+                     }
+                 }
+                 _ => push(Ev::Power),
+             },
+             WM_WTSSESSION_CHANGE => match w.0 as u32 {
+-                WTS_SESSION_LOCK => push(Ev::Visible(false)),
+-                WTS_SESSION_UNLOCK => push(Ev::Visible(true)),
++                WTS_SESSION_LOCK => push(Ev::Locked(true)),
++                WTS_SESSION_UNLOCK => push(Ev::Locked(false)),
+                 _ => {}
+             },
+             WM_QUERYENDSESSION => {

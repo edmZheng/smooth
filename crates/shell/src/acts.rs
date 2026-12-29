@@ -406,6 +406,12 @@ impl App {
                     crate::update::fetch(&self.link, r, self.run.trial);
                 }
             }
+            Act::Hdr => {
+                if !self.st.hdr_busy {
+                    self.st.hdr_busy = true;
+                    jobs::hdr(&self.link, true);
+                }
+            }
             Act::ColorPicker => {
                 self.close(false);
                 crate::pick::colour(&self.link);

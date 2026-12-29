@@ -28,6 +28,7 @@ pub enum Msg {
     Levels([f32; os::audio::BANDS]),
     Sound(os::audio::Sound),
     Net(os::net::Net),
+    Hdr(Option<bool>, bool, bool),
     Screens(Vec<os::power::Screen>),
     Schemes((Option<os::power::Mode>, Vec<os::power::Plan>)),
     InUse(os::privacy::InUse),
@@ -226,6 +227,31 @@ pub fn stats(link: &Link) -> Sender<StatsAsk> {
 }
 
 static APPS: AtomicU64 = AtomicU64::new(0);
+pub fn hdr(link: &Link, toggle: bool) {
+    let link = link.clone();
+    os::util::thread("hdr", move || {
+        let before = os::power::hdr_active();
+        if !toggle {
+            link.send(Msg::Hdr(before, false, false));
+            return;
+        }
+        let launcher = os::util::data_dir().join("HDR").join("一键切换HDR.exe");
+        if before.is_none() || std::process::Command::new(launcher).spawn().is_err() {
+            link.send(Msg::Hdr(before, true, true));
+            return;
+        }
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(200));
+            let current = os::power::hdr_active();
+            if current.is_some() && current != before {
+                link.send(Msg::Hdr(current, true, false));
+                return;
+            }
+        }
+        link.send(Msg::Hdr(os::power::hdr_active(), true, true));
+    });
+}
+
 pub fn apps(link: &Link) {
     let link = link.clone();
     let turn = APPS.fetch_add(1, SeqCst) + 1;

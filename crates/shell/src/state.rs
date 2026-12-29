@@ -55,6 +55,7 @@ pub enum Quick {
     Bluetooth,
     Sound,
     Power,
+    Battery,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -229,6 +230,7 @@ pub enum Act {
     /// Ask for a new version now.
     LookForUpdate,
     Update,
+    Hdr,
     ColorPicker,
     Quit,
     RestartExplorer,
@@ -378,6 +380,8 @@ pub struct State {
     pub mixer: bool,
     pub net: os::net::Net,
     pub battery: Option<os::power::Battery>,
+    pub hdr: Option<bool>,
+    pub hdr_busy: bool,
     pub screens: Vec<os::power::Screen>,
     pub mode: Option<os::power::Mode>,
     pub plans: Vec<os::power::Plan>,
@@ -468,6 +472,8 @@ impl State {
             mixer: false,
             net: Default::default(),
             battery: None,
+            hdr: None,
+            hdr_busy: false,
             screens: vec![],
             mode: None,
             plans: vec![],

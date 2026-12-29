@@ -57,6 +57,7 @@ pub fn grows_from(st: &State, w: &What) -> Option<Island> {
 pub fn panel_owner(w: &What) -> Option<Island> {
     match w {
         What::Home | What::Start | What::Code | What::Clips | What::Shot | What::Update => Some(Island::Pill),
+        What::Quick(Quick::Battery) => Some(Island::Battery),
         What::Quick(_) => Some(Island::Status),
         _ => None,
     }
@@ -423,6 +424,7 @@ impl Overlay {
             match (slot.as_mut(), want) {
                 (Some(s), Some(p)) => {
                     let r = rect_of(&p);
+                    s.prepare_popup(&cx, &self.style, &p.what)?;
                     let jump = matches!(p.what, What::Menu(_)) && s.what != p.what;
                     // From one app to the next the pointer is waiting for the pictures.
                     let quick = s.what == p.what || matches!((&s.what, &p.what), (What::Windows(_), What::Windows(_)));
@@ -994,6 +996,8 @@ mod tests {
             for what in [What::Start, What::Home, What::Clips, What::Code, What::Shot, What::Update] {
                 assert_eq!(grows_from(&st, &what), (!floating).then_some(Island::Pill));
             }
+            assert_eq!(grows_from(&st, &What::Quick(Quick::Battery)), (!floating).then_some(Island::Battery));
+            assert_eq!(grows_from(&st, &What::Quick(Quick::Power)), (!floating).then_some(Island::Status));
             assert_eq!(grows_from(&st, &What::Quick(Quick::Main)), (!floating).then_some(Island::Status));
             assert_eq!(grows_from(&st, &What::Widget(Island::Github)), None);
         }

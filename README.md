@@ -1,3 +1,13 @@
+# Smooth 定制版 · Windows 11 x64
+
+[下载 custom 分支 ZIP](https://github.com/edmZheng/smooth/archive/refs/heads/custom.zip) · [安装和更新说明](windows-custom/README.md)
+
+解压完整目录，双击根目录的 **Install.cmd**，然后从开始菜单打开 **Smooth 定制版（试用）**。已运行 Smooth 时请先退出。定制版基于官方 0.6.0，包含 HDR 快捷开关、桌面 HDR 工具、液体电量组件、悬停闪烁修复及补丁更新器。
+
+下面是上游项目的原始说明，其中 Download 链接指向官方版本。
+
+---
+
 <p align="center"><img src="docs/images/banner.webp" width="100%" alt="The bar over three wallpapers: its glass takes their colours while the pill shows music, a message and the volume"></p>
 <h1 align="center">Smooth</h1>
 <p align="center">A shell for Windows 11: a floating bar of glass islands, and one pill that grows into whatever you need.</p>

@@ -140,6 +140,7 @@ Network = 网络
 Not available = 不可用
 On = 开启
 No output = 无输出设备
+Battery = 电量
 Power = 电源
 Brightness = 亮度
 Volume = 音量

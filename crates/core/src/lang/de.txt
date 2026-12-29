@@ -165,6 +165,7 @@ Bluetooth is off = Bluetooth ist aus
 No paired devices = Keine gekoppelten Geräte
 Charging = Wird geladen
 Plugged in = Netzbetrieb
+Battery = Akku
 On battery = Akkubetrieb
 Mode = Modus
 Plan = Energieplan

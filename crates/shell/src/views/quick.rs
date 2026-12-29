@@ -60,7 +60,7 @@ pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
         Quick::Wifi | Quick::Bluetooth => 440.0,
         Quick::Tray => (PAD * 2.0 + 48.0 + tray(st).len().max(1) as f32 * 46.0).min(500.0),
         Quick::Sound => (PAD * 2.0 + 48.0 + 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)).min(620.0),
-        Quick::Power => PAD * 2.0 + 48.0 + if st.battery.is_some() { 76.0 } else { 0.0 } + if st.mode.is_some() { 28.0 + 40.0 + 12.0 } else { 0.0 } + 28.0 + st.plans.len() as f32 * 42.0 + 44.0,
+        Quick::Battery | Quick::Power => PAD * 2.0 + 48.0 + if st.battery.is_some() { 76.0 } else { 0.0 } + if st.mode.is_some() { 28.0 + 40.0 + 12.0 } else { 0.0 } + 28.0 + st.plans.len() as f32 * 42.0 + 44.0,
     };
     (W, h.min(ctx.h - 24.0))
 }
@@ -87,7 +87,7 @@ pub fn draw(ui: &mut Ui, q: Quick) {
             let st = ui.st;
             ui.out.body = Some((a, 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)));
         }
-        Quick::Power => power(ui, a),
+        Quick::Battery | Quick::Power => power(ui, a, q == Quick::Battery),
     }
 }
 
@@ -256,7 +256,7 @@ fn shortcuts(ui: &mut Ui, mut a: Rect) {
         (g::PICKER, tr("Colour picker"), None, Act::ColorPicker),
         (g::NIGHT, tr("Night light"), None, Act::Url("ms-settings:nightlight".into())),
         (g::CAST, tr("Cast"), None, Act::Url("ms-settings-connectabledevices:devicediscovery".into())),
-        (g::ACCESS, tr("Accessibility"), None, Act::Url("ms-settings:easeofaccess".into())),
+        (g::SCREEN, "HDR", st.hdr, Act::Hdr),
     ];
     let mut it = tiles.into_iter();
     for _ in 0..2 {
@@ -314,16 +314,23 @@ fn bluetooth(ui: &mut Ui, mut a: Rect) {
     }
 }
 
-fn power(ui: &mut Ui, mut a: Rect) {
+fn power(ui: &mut Ui, mut a: Rect, from_battery: bool) {
     let (st, c) = (ui.st, ui.c);
-    head(ui, &mut a, tr("Power"), None);
+    if from_battery {
+        let mut h = a.cut_top(36.0);
+        a.cut_top(12.0);
+        ui.icon_button(h.cut_right(34.0).center(32.0, 32.0), g::CLOSE, tr("Close"), Act::Close);
+        ui.text(tr("Power"), h.inset(6.0, 0.0), 15.0, 600, c.text);
+    } else {
+        head(ui, &mut a, tr("Power"), None);
+    }
     if let Some(b) = &st.battery {
         let mut r = a.cut_top(64.0);
         a.cut_top(12.0);
         ui.card(r);
         r = r.inset(16.0, 0.0);
         let ring = r.cut_left(44.0);
-        let col = if b.percent <= 15 && !b.plugged { c.bad } else { c.good };
+        let col = super::bar::battery_color(&c, b.percent);
         ui.p.ring(ring.cx(), ring.cy(), 18.0, 4.5, b.percent as f32 / 100.0, col, c.track);
         r.cut_left(12.0);
         ui.text(&smooth_core::i18n::percent(b.percent), rect(r.x, r.cy() - 21.0, r.w, 22.0), 17.0, 600, c.text);

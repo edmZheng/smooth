@@ -165,6 +165,7 @@ Bluetooth is off = A Bluetooth ki van kapcsolva
 No paired devices = Nincsenek párosított eszközök
 Charging = Töltés
 Plugged in = Csatlakoztatva a hálózathoz
+Battery = Akkumulátor
 On battery = Akkumulátorról
 Mode = Mód
 Plan = Terv

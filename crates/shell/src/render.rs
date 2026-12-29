@@ -64,6 +64,9 @@ pub fn run(args: &[String]) -> Result<()> {
             eprintln!("unknown view: {name}");
             std::process::exit(2);
         };
+        if let (Some(b), Some(n)) = (st.battery.as_mut(), val("charge").and_then(|s| s.parse::<u8>().ok())) {
+            b.percent = n.min(100);
+        }
         let out = args.get(1).cloned().unwrap_or("out.png".into());
         // The first pass finds out which pictures are needed.
         for _ in 0..2 {
@@ -88,6 +91,13 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
     let island = |s: &str| Island::ALL.iter().copied().find(|i| format!("{i:?}").to_lowercase() == s);
     Some(vec![match name {
         "bar" => return Some(vec![]),
+        "battery" | "battery-charging" | "battery-full" | "battery-low" | "battery-paused" => {
+            let charging = name == "battery-charging";
+            let plugged = charging || matches!(name, "battery-full" | "battery-paused");
+            let percent = match name { "battery-full" => 100, "battery-low" => 9, _ => 64 };
+            st.battery = Some(os::power::Battery { percent, charging, plugged, saver: false, minutes: None });
+            What::Island(Island::Battery)
+        }
         "home" => What::Home,
         "month" => {
             st.month = true;
@@ -150,7 +160,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "windows" => What::Windows("Notes".into()),
         "media-preview" | "media-paused" => {
             let id = "MSEdge";
-            st.players.push(os::media::Player { key: 1, app: id.into(), playing: name == "media-preview", can_play_pause: true, can_prev: true, can_next: true });
+            st.players.push(os::media::Player { key: 1, video: false, app: id.into(), playing: name == "media-preview", can_play_pause: true, can_prev: true, can_next: true });
             st.owner.insert(401, id.into());
             st.wins.push(os::wins::Win { hwnd: 401, title: "Northern Lights – The Quiet Hours".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized: true, monitor: 1 });
             What::Windows(id.into())
@@ -202,6 +212,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Quick(Quick::Main)
         }
         "sound" => What::Quick(Quick::Sound),
+        "battery-power" => What::Quick(Quick::Battery),
         "power" => What::Quick(Quick::Power),
         "weather" => What::Weather,
         "menu" => What::Menu(Menu::App("Notes".into())),
@@ -415,6 +426,9 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
         }
         for s in &out.sprites {
             draw_sprite(p, &st.pal, &s.draw, s.r);
+        }
+        if let Some((r, c, value)) = out.liquid {
+            p.liquid(r, c, value, true);
         }
         if let Some((r, c)) = out.wave {
             for i in 0..5 {

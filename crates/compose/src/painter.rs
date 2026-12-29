@@ -349,6 +349,58 @@ impl<'a> Painter<'a> {
             unsafe { self.dc.DrawGeometry(&g, &b, width, &self.gfx.shared.round) }
         }
     }
+    /// Liquid advances along X. Its front repeats vertically once per capsule height.
+    pub fn liquid(&self, a: Rect, color: Color, value: f32, still: bool) {
+        if value <= 0.0 { return; }
+        let h = a.h / if still { 1.0 } else { 2.0 };
+        let level = a.w * value;
+        let amp = 1.6_f32.min(0.16 * level.min(a.w - level).max(0.0));
+        let inset = |y: f32| {
+            if !still { return 0.0; }
+            let rad = h * 0.5;
+            rad - (rad * rad - (y - rad).powi(2)).max(0.0).sqrt()
+        };
+        let steps = if still { 120 } else { 240 };
+        let dy = a.h / steps as f32;
+        for back in [true, false] {
+            let edge = |y: f32| {
+                let t = std::f32::consts::TAU * y / h;
+                let wave = if back { 0.52 + 0.9 * (t + 2.25).sin() } else { t.sin() + 0.16 * (2.0 * t + 0.3).sin() };
+                (level + amp * wave).clamp(inset(y), a.w - inset(y))
+            };
+            let shape = self.path(|sink| unsafe {
+                sink.BeginFigure(v2(a.x + inset(0.0), a.y), D2D1_FIGURE_BEGIN_FILLED);
+                for i in 0..=steps {
+                    let y = i as f32 * dy;
+                    sink.AddLine(v2(a.x + edge(y), a.y + y));
+                }
+                for i in (0..=steps).rev() {
+                    let y = i as f32 * dy;
+                    sink.AddLine(v2(a.x + inset(y), a.y + y));
+                }
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            });
+            let light = color.mix(Color::WHITE, 0.30);
+            let deep = color.mix(Color::BLACK, 0.18);
+            let stops = if back {
+                [(0.0, color.alpha(0.44)), (0.8, color.alpha(0.48)), (1.0, light.alpha(0.65))]
+            } else {
+                [(0.0, deep), (0.76, color), (1.0, light)]
+            };
+            if let (Some(g), Some(b)) = (shape, self.gradient(&stops, (a.x, a.y), (a.x + level + amp, a.y))) {
+                unsafe { self.dc.FillGeometry(&g, &b, None) }
+            }
+        }
+        // A few pinpricks of light travel with the current.
+        for (x, y, radius) in [(0.42, 0.29, 0.036), (0.60, 0.70, 0.022), (0.73, 0.45, 0.026), (0.31, 0.82, 0.017)] {
+            let x = level * x;
+            let radius = h * radius;
+            if x < radius + inset(h * y) + 0.9 || x + radius > level - amp * 1.2 { continue; }
+            for n in 0..if still { 1 } else { 2 } {
+                self.circle(a.x + x, a.y + h * (y + n as f32), radius, Color::WHITE.alpha(0.53));
+            }
+        }
+    }
     /// One line, vertically centred in `a`, ending with an ellipsis when it does not fit.
     pub fn text(&self, s: &str, a: Rect, t: TextStyle) {
         if let Some(cut) = self.gfx.shared.cut.borrow_mut().as_mut() {

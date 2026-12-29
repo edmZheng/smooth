@@ -79,6 +79,7 @@ pub fn draw(ui: &mut Ui, i: Island) {
         s.tip = match i {
             Island::Ai if st.cfg.ai.detail == Detail::Rings => Some(s.detail.clone()),
             Island::ShowDesktop => Some(s.label.clone()),
+            Island::Battery => Some(s.detail.clone()),
             _ => None,
         };
     }
@@ -90,6 +91,14 @@ fn detail(st: &State, i: Island) -> String {
     let s = &st.stats;
     match i {
         Island::Memory if s.mem_total > 0 => format!("{}, {}", percent(s.mem_used as f32 / s.mem_total as f32), bytes(s.mem_used)),
+        Island::Battery => st.battery.map_or_else(String::new, |b| {
+            let source = if b.charging { tr("Charging") } else if b.plugged { tr("Plugged in") } else { tr("On battery") };
+            let detail = format!("{} · {}", source, smooth_core::i18n::percent(b.percent));
+            if let Some(m) = b.minutes.filter(|_| !b.plugged && !b.charging) {
+                return format!("{} · {}", detail, tr("{} left").replace("{}", &span(m as i64 * 60)));
+            }
+            detail
+        }),
         Island::Cpu => percent(s.cpu),
         Island::Disk => s.disks.first().map_or(String::new(), |d| match st.cfg.bar.disk {
             DiskShows::Free => format!("{}: {}", d.letter, tr("{} free").replace("{}", &bytes(d.free))),
@@ -131,6 +140,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
             Pill::Media => (st.track.as_ref().map(|t| format!("{} – {}", t.title, t.artist))?, Act::Toggle(What::Home)),
             _ => (tr("Home").to_string(), Act::Toggle(What::Home)),
         }),
+        Island::Battery => Some((tr("Battery").into(), Act::Toggle(What::Quick(Quick::Battery)))),
         Island::Memory => w("Memory"),
         Island::Cpu => w("Processor"),
         Island::Disk => w("Disks"),
@@ -260,6 +270,38 @@ fn tray(f: &mut Flow, st: &State, ctx: Ctx) {
     f.gap(5.0);
 }
 
+/// A single continuous hue curve for both the meter and the power panel.
+pub fn battery_color(c: &Palette, percent: u8) -> Color {
+    let t = f32::from(percent.min(100)) / 100.0;
+    let hue = (-6.0 + t * (110.0 + 50.0 * t)).rem_euclid(360.0);
+    let (sat, light) = if c.dark { (0.91 - 0.19 * t, 0.64 - 0.095 * t) } else { (0.83 - 0.05 * t, 0.47 - 0.13 * t) };
+    Color::from_hsl(hue, sat, light)
+}
+
+/// The island itself is the gauge. Keep the exact reading in the tooltip in both modes.
+fn battery(f: &mut Flow, st: &State) {
+    let Some(b) = st.battery else { return };
+    let c = f.c;
+    let value = f32::from(b.percent) / 100.0;
+    let col = battery_color(&c, b.percent);
+    if b.charging || b.plugged {
+        f.add(H, |ui, r| {
+            let glyph = if b.charging { g::BOLT } else if b.percent == 100 { g::CHECK } else { g::PAUSE };
+            ui.p.ring(r.cx(), r.cy(), 16.5, 3.0, value, col, c.text.alpha(0.18));
+            ui.p.icon(glyph, r, if b.charging { 18.0 } else { 14.0 }, col);
+        });
+        return;
+    }
+    f.add(82.0, |ui, r| {
+        let r = r.inset(4.0, 4.0);
+        if st.look.animations && !b.saver && b.percent > 0 && b.percent < 100 {
+            ui.out.liquid = Some((r, col, value));
+        } else {
+            ui.p.liquid(r, col, value, true);
+        }
+    });
+}
+
 fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
     let c = f.c;
     let day = Date::of(st.now);
@@ -267,6 +309,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         Island::Pill => return pill(f, st),
         Island::Apps => return apps(f, st, ctx),
         Island::Tray => return tray(f, st, ctx),
+        Island::Battery => return battery(f, st),
         Island::ShowDesktop => return f.add(H, |ui, r| ui.p.icon(g::SCREEN, r, 18.0, c.text)),
         Island::Status => {
             f.gap(6.0);
@@ -303,12 +346,6 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 f.icon(net_glyph(st), 15.0, if st.net.online { c.text } else { c.dim });
                 f.gap(8.0);
                 f.icon(volume_glyph(st), 15.0, if st.sound.muted { c.dim } else { c.text });
-                if let Some(b) = &st.battery {
-                    f.gap(8.0);
-                    f.icon(battery_glyph(b), 17.0, if b.percent <= 10 && !b.plugged { c.bad } else { c.text });
-                    f.gap(3.0);
-                    f.sized(&smooth_core::i18n::percent(b.percent), "88%", 12.5, 400, c.dim);
-                }
             });
             let now = smooth_core::i18n::long_date(day) + ", " + &st.clock(minutes(st.now));
             chunk(f, tr("Home"), now, Act::Toggle(What::Home), &mut |f| {

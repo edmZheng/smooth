@@ -88,7 +88,7 @@ pub fn draw(ui: &mut Ui) {
         }
     }
     let part = match u.stage {
-        Stage::Fetching(v) => Some((v, tr("Fetching the new version"))),
+        Stage::Fetching(v) => Some((v, match v { v if v < 0.3 => "正在下载源码并应用 HDR 补丁", v if v < 0.8 => "正在编译 HDR 版，请稍候", v if v < 0.95 => "正在验证新版", _ => "准备安装，请确认管理员授权" })),
         Stage::Ready => Some((1.0, tr("Starting it"))),
         _ => None,
     };
@@ -111,7 +111,7 @@ pub fn draw(ui: &mut Ui) {
         foot.cut_right(6.0);
     };
     if newer {
-        last(if matches!(u.stage, Stage::Failed(_)) { tr("Try again") } else { tr("Update now") }, Kind::Primary, Act::Update);
+        last(if matches!(u.stage, Stage::Failed(_)) { tr("Try again") } else { "更新并保留 HDR" }, Kind::Primary, Act::Update);
         last(tr("Not now"), Kind::Quiet, Act::Close);
     } else {
         last(tr("Close"), Kind::Normal, Act::Close);

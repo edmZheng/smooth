@@ -164,6 +164,7 @@ Bluetooth is off = Bluetooth выключен
 No paired devices = Нет сопряжённых устройств
 Charging = Зарядка
 Plugged in = Подключено к сети
+Battery = Батарея
 On battery = От батареи
 Mode = Режим
 Plan = План

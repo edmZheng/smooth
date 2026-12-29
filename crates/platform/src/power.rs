@@ -279,6 +279,29 @@ struct SetWhite {
 }
 const COLOR_INFO: i32 = 15;
 const HDR: u32 = 2;
+
+/// Match the desktop switch, including the built-in laptop display.
+pub fn hdr_active() -> Option<bool> {
+    unsafe {
+        let (mut n, mut k) = (0, 0);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut n, &mut k) != ERROR_SUCCESS {
+            return None;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); n as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); k as usize];
+        if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut n, paths.as_mut_ptr(), &mut k, modes.as_mut_ptr(), None) != ERROR_SUCCESS {
+            return None;
+        }
+        let mut active = None;
+        for p in paths.iter().take(n as usize) {
+            let mut c = ColorInfo { header: header::<ColorInfo>(COLOR_INFO, &p.targetInfo), flags: 0, encoding: 0, bits: 0, mode: 0 };
+            if DisplayConfigGetDeviceInfo(&mut c.header) == 0 && c.flags & 16 != 0 {
+                active = Some(active.unwrap_or(false) || c.mode == HDR);
+            }
+        }
+        active
+    }
+}
 /// Not documented, though Twinkle Tray uses it too. So the answer is always checked.
 const SET_WHITE: i32 = 0xFFFF_FFEE_u32 as i32;
 static REFUSED: AtomicBool = AtomicBool::new(false);
